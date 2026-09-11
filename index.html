@@ -4589,7 +4589,7 @@
 
     .contract-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(270px, 1fr));
+      grid-template-columns: 1fr;
       gap: 14px;
     }
 
@@ -5478,7 +5478,7 @@
           <button type="button" class="btn btn-outline btn-sm" onclick="openBatchServiceRequestModal()"><i
               class="fa-solid fa-layer-group"></i>Batch Print</button>
           <button type="button" class="btn btn-primary btn-sm"
-            onclick="openServiceRequestFormModal(null,null);"><i
+            onclick="pickClientThenOpen(function(cid){createQuickServiceRequest(cid);});"><i
               class="fa-solid fa-plus"></i>New Service Request</button>
         </div>
         <div class="card">
@@ -7942,6 +7942,20 @@
     function contractsDueForJO() {
       return contracts.filter(k => isJobDue(k));
     }
+    /* ---- Maps a Contract's type to the closest matching Service/Request type,
+       so a Job Order or Service Request created against a contract can default
+       its service type instead of asking the user to re-type what the contract
+       already says it's for. ---- */
+    function serviceTypeFromContractType(contractType) {
+      const map = {
+        'Pest Control Contract': 'General Pest Control',
+        'Disinfection Contract': 'Disinfection',
+        'Termite Contract': 'Termite Treatment',
+        'General Service Contract': 'General Pest Control',
+        'Other': 'Other'
+      };
+      return map[contractType] || '';
+    }
 
     /* ---- Shared personnel checklist markup, used by the Job Order, Encode,
        and Batch Job Order forms so assignment always looks/behaves the same. ---- */
@@ -8731,7 +8745,7 @@
           <div class="foot">
             <button type="button" class="btn btn-outline btn-sm" onclick="openContractFormModal('${k.id}')"><i class="fa-solid fa-pen"></i>Edit</button>
             <button type="button" class="btn btn-outline btn-sm" onclick="openRenewContractModal('${k.id}')"><i class="fa-solid fa-rotate"></i>Renew</button>
-            <button type="button" class="btn ${overdue ? 'btn-primary' : 'btn-outline'} btn-sm" onclick="pickContactThenOpen('${c.id}', function(ctid){ openJobOrderFormModal(null,'${c.id}','${k.id}',null,ctid); })"><i class="fa-solid fa-calendar-plus"></i>Job Order</button>
+            <button type="button" class="btn ${overdue ? 'btn-primary' : 'btn-outline'} btn-sm" onclick="openJobOrderFormModal(null,'${c.id}','${k.id}',null,null)"><i class="fa-solid fa-calendar-plus"></i>Job Order</button>
           </div>
           ${kJobs.length ? `<div class="table-sub" style="margin:10px 0 4px;font-weight:600;">Job Orders (${kJobs.length})</div>
           <div class="data-table-wrap"><table class="data-table"><thead><tr><th>Job No.</th><th>Date</th><th>Status</th><th></th></tr></thead><tbody>
@@ -8951,6 +8965,31 @@
       if ($('#page-service-requests').classList.contains('active')) renderServiceRequestsPage();
     }
 
+    /* ---- "New Service Request" only truly needs one human decision — which
+       client it's for. Once that's picked (via pickClientThenOpen), everything
+       else defaults sensibly and the record is created immediately instead of
+       stopping at another form. "Edit Details" on the toast covers anyone who
+       wants to add a description or change a default afterward. ---- */
+    function createQuickServiceRequest(clientId) {
+      const client = clientById(clientId);
+      if (!client) { showToast('error', 'Client not found.'); return; }
+      const addr = primaryAddress(clientId);
+      const activeContract = contractsForClient(clientId).find(isContractActive);
+      const requestType = (activeContract && serviceTypeFromContractType(activeContract.contractType)) || REQUEST_TYPES[0];
+      const r = {
+        id: uid('req'), requestNo: genRequestNo(), clientId,
+        requestType, priority: 'Normal', requestedDate: todayISO(), status: 'New',
+        addressId: addr ? addr.id : null, contractId: activeContract ? activeContract.id : null,
+        description: '', assignedPersonnel: [], resolution: '',
+        createdAt: nowISO(), updatedAt: nowISO()
+      };
+      serviceRequests.push(r);
+      logActivity(clientId, 'Service Request', 'Request created', `${r.requestNo} (${r.requestType}) created for ${client.companyName}.`);
+      showToast('success', `Service Request ${r.requestNo} created for ${client.companyName}.`, { label: 'Edit Details', onClick: () => openServiceRequestFormModal(r.id) });
+      renderClientProfile();
+      if ($('#page-service-requests').classList.contains('active')) renderServiceRequestsPage();
+    }
+
     /* ---- Job Orders (feed the existing Schedule / Calendar) ---- */
     function renderJobsTab(c) {
       const list = jobOrdersForClient(c.id);
@@ -9010,27 +9049,36 @@
       const addrs = addressesForClient(cid);
       const kContracts = contractsForClient(cid);
       // The Contact dropdown is scoped strictly to this Client's own contacts
-      // (workflow point #9/#21) — never another client's people.
-      const selectedContactId = editing ? editing.contactId : contactId;
+      // (workflow point #9/#21) — never another client's people. When the caller
+      // didn't hand in a specific contact (and we're not editing), default straight
+      // to this client's primary contact so their person/email/phone carry over
+      // automatically instead of making the user pick one every time.
+      const defaultContact = (!editing && !contactId) ? primaryContactForClient(cid) : null;
+      const selectedContactId = editing ? editing.contactId : (contactId || (defaultContact ? defaultContact.id : null));
       let kContacts = activeContactsForClient(cid);
       if (selectedContactId && !kContacts.some(k => k.id === selectedContactId)) {
         const inactiveSelected = contactById(selectedContactId);
         if (inactiveSelected) kContacts = kContacts.concat([inactiveSelected]);
       }
-      const prefillContract = contractId ? contracts.find(k => k.id === contractId) : null;
+      // Auto-detect which contract this Job Order is "for" when the caller didn't say
+      // so explicitly (e.g. opened straight from a Contact rather than a Contract row)
+      // — prefer the client's active contract, or their only contract if they just
+      // have the one. Job Date and Service Type below then prefill sensibly without
+      // forcing a contract choice most clients don't even have more than one of.
+      const explicitContract = contractId ? contracts.find(k => k.id === contractId) : null;
+      const autoContract = (!editing && !explicitContract)
+        ? (kContracts.find(isContractActive) || (kContracts.length === 1 ? kContracts[0] : null))
+        : null;
+      const prefillContract = explicitContract || autoContract;
+      const defaultContractId = editing ? (editing.contractId || '') : (prefillContract ? prefillContract.id : '');
       const dateVal = editing ? editing.jobDate : ((prefillContract && nextJobDueDate(prefillContract)) || todayISO());
+      const serviceTypeVal = editing ? (editing.serviceType || '') : ((prefillContract && serviceTypeFromContractType(prefillContract.contractType)) || 'General Pest Control');
       const startVal = editing ? (editing.startTime || '') : '';
       const endVal = editing ? (editing.endTime || '') : '';
-      const personnelVal = editing ? (editing.assignedPersonnel || []) : [];
-
-      const personnelHTML = REP_ROLES.map(role => {
-        const names = repRoster[role];
-        if (!names.length) return '';
-        return `<div class="cal-personnel-role-label">${esc(role)}</div>${names.map(name => {
-          const key = repKey(role, name); const checked = personnelVal.includes(key);
-          return `<label class="cal-personnel-row"><input type="checkbox" class="jofPersonnel" value="${esc(key)}" ${checked ? 'checked' : ''}><span>${esc(name)}</span></label>`;
-        }).join('')}`;
-      }).join('');
+      // Default Service Address to the client's primary address (workflow ask: the
+      // user should only have to touch this when the job is for a different,
+      // non-primary location, e.g. a specific tower/branch).
+      const defaultAddressId = editing ? (editing.addressId || '') : ((primaryAddress(cid) || {}).id || '');
 
       const body = `
     <div class="form-grid">
@@ -9044,15 +9092,14 @@
       </div>
       <div class="field" style="grid-column:1/-1;" id="jofContactInfo">${jofContactInfoHTML(selectedContactId)}</div>
       ${!kContacts.length ? `<div class="field" style="grid-column:1/-1;"><div class="callout callout-info"><i class="fa-solid fa-circle-info"></i>This client has no contacts yet. <button type="button" class="btn btn-outline btn-sm" style="margin-left:8px;" onclick="closeModal();openContactFormModal(null,'${cid}');">Add Contact</button></div></div>` : ''}
-      <div class="field"><label>Contract</label><select id="jofContract"><option value="">&mdash; None &mdash;</option>${kContracts.map(k => `<option value="${k.id}" ${((editing && editing.contractId === k.id) || (!editing && contractId === k.id)) ? 'selected' : ''}>${esc(k.contractNo)}</option>`).join('')}</select></div>
-      <div class="field"><label>Service Address</label><select id="jofAddress"><option value="">&mdash; None &mdash;</option>${addrs.map(a => `<option value="${a.id}" ${editing && editing.addressId === a.id ? 'selected' : ''}>${esc(a.addressTitle)}</option>`).join('')}</select></div>
-      <div class="field"><label>Service Type <span class="req">*</span></label><input type="text" id="jofService" value="${editing ? esc(editing.serviceType) : ''}" placeholder="e.g. Termite Treatment"></div>
+      <div class="field"><label>Contract</label><select id="jofContract"><option value="">&mdash; None &mdash;</option>${kContracts.map(k => `<option value="${k.id}" ${defaultContractId === k.id ? 'selected' : ''}>${esc(k.contractNo)}</option>`).join('')}</select></div>
+      <div class="field"><label>Service Address</label><select id="jofAddress"><option value="">&mdash; None &mdash;</option>${addrs.map(a => `<option value="${a.id}" ${defaultAddressId === a.id ? 'selected' : ''}>${esc(a.addressTitle)}</option>`).join('')}</select></div>
+      <div class="field"><label>Service Type</label><input type="text" id="jofService" value="${esc(serviceTypeVal)}" placeholder="e.g. Termite Treatment"></div>
       <div class="field"><label>Job Date <span class="req">*</span></label><input type="date" id="jofDate" value="${dateVal}"></div>
       <div class="field"><label>Start Time</label><input type="time" id="jofStart" value="${startVal}"></div>
       <div class="field"><label>End Time</label><input type="time" id="jofEnd" value="${endVal}"></div>
       <div class="field"><label>Shift</label><select id="jofShift"><option value="day" ${(!editing || editing.shift === 'day') ? 'selected' : ''}>Day Shift</option><option value="night" ${editing && editing.shift === 'night' ? 'selected' : ''}>Night Shift</option></select></div>
       <div class="field"><label>Status <span class="req">*</span></label><select id="jofStatus">${JOB_ORDER_STATUSES.map(s => `<option ${(editing ? editing.status === s : s === 'Pending') ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
-      <div class="field" style="grid-column:1/-1;"><label>Assigned Personnel</label><div class="cal-personnel-list">${personnelHTML || '<span class="rep-empty-note">No representatives yet &mdash; add them under Our Representatives.</span>'}</div></div>
       <div class="field" style="grid-column:1/-1;"><label>Notes</label><textarea id="jofNotes" rows="2">${editing ? esc(editing.notes || '') : ''}</textarea></div>
     </div>`;
       openModal(editing ? 'Edit Job Order' : 'Create Job Order', body, [{
@@ -9062,18 +9109,24 @@
     }
 
     function readJobOrderForm() {
+      const contractId = $('#jofContract').value || null;
+      const typedServiceType = $('#jofService').value.trim();
+      // Service Type is no longer a blocking required field (workflow ask: Create JO
+      // should only need Date + Service Address) — fall back to whatever the selected
+      // Contract implies, then to a generic default, so Save always has something usable.
+      const linkedContract = contractId ? contracts.find(k => k.id === contractId) : null;
+      const serviceType = typedServiceType || (linkedContract && serviceTypeFromContractType(linkedContract.contractType)) || 'General Pest Control';
       return {
         contactId: $('#jofContactSel').value || null,
-        contractId: $('#jofContract').value || null,
+        contractId,
         addressId: $('#jofAddress').value || null,
-        serviceType: $('#jofService').value.trim(),
+        serviceType,
         jobDate: $('#jofDate').value,
         startTime: $('#jofStart').value,
         endTime: $('#jofEnd').value,
         shift: $('#jofShift').value,
         status: $('#jofStatus').value,
-        notes: $('#jofNotes').value.trim(),
-        assignedPersonnel: Array.from(document.querySelectorAll('.jofPersonnel:checked')).map(cb => cb.value)
+        notes: $('#jofNotes').value.trim()
       };
     }
 
@@ -9081,22 +9134,29 @@
       return { Pending: 'pending', Confirmed: 'confirmed', Ongoing: 'ongoing', Completed: 'completed', Cancelled: 'cancelled' }[s] || 'pending';
     }
 
-    function saveJobOrderFromModal(clientId, serviceRequestId, force) {
-      const v = readJobOrderForm();
+    function saveJobOrderFromModal(clientId, serviceRequestId, force, precomputedValues) {
+      // On a forced retry (after "Continue Anyway" on a schedule conflict) the form fields
+      // this came from have already been replaced by the conflict dialog's own markup, so
+      // reuse the values captured on the first pass instead of re-reading a form that's no
+      // longer in the DOM.
+      const v = precomputedValues || readJobOrderForm();
       // Data integrity (workflow point #21): a Job Order must be created FROM a Contact
       // that actually belongs to this Client — never silently, never cross-client.
       if (!v.contactId) { showToast('error', 'Select a Contact before creating the Job Order.'); return; }
       const selectedContact = contactById(v.contactId);
       if (!selectedContact || selectedContact.clientId !== clientId) { showToast('error', 'That contact doesn\u2019t belong to this client. Select a valid contact.'); return; }
-      if (!v.serviceType) { showToast('error', 'Enter the service type.'); return; }
       if (!v.jobDate) { showToast('error', 'Pick a job date.'); return; }
       if (v.contractId) { const k = contracts.find(x => x.id === v.contractId); if (!k || k.clientId !== clientId) { showToast('error', 'That contract doesn\u2019t belong to this client.'); return; } }
       if (v.addressId) { const a = clientAddresses.find(x => x.id === v.addressId); if (!a || a.clientId !== clientId) { showToast('error', 'That address doesn\u2019t belong to this client.'); return; } }
 
       if (!force) {
-        const excludeCalId = editingJobOrderId ? (jobOrders.find(j => j.id === editingJobOrderId) || {}).calendarEntryId : null;
-        const conflicts = findScheduleConflicts(v.jobDate, v.startTime, v.endTime, v.assignedPersonnel, excludeCalId);
-        if (conflicts.length) { showJobOrderConflictModal(clientId, serviceRequestId, conflicts); return; }
+        // Technician isn't chosen until Encode, so the only personnel worth checking for a
+        // double-booking here is whatever this Job Order was already encoded with (if it's
+        // being edited, not created) — a brand-new Job Order has nobody assigned yet.
+        const existingJO = editingJobOrderId ? jobOrders.find(j => j.id === editingJobOrderId) : null;
+        const excludeCalId = existingJO ? existingJO.calendarEntryId : null;
+        const conflicts = findScheduleConflicts(v.jobDate, v.startTime, v.endTime, (existingJO && existingJO.assignedPersonnel) || [], excludeCalId);
+        if (conflicts.length) { showJobOrderConflictModal(clientId, serviceRequestId, conflicts, v); return; }
       }
 
       const client = clientById(clientId);
@@ -9108,13 +9168,16 @@
         Object.assign(j, v, { updatedAt: nowISO() });
         let entry = calendarEntries.find(e => e.id === j.calendarEntryId);
         if (!entry) { entry = { id: 'ce' + (calEntryNextId++) }; calendarEntries.push(entry); j.calendarEntryId = entry.id; }
-        Object.assign(entry, { date: v.jobDate, time: v.startTime, endTime: v.endTime, clientName: displayName, service: v.serviceType, shift: v.shift, status: jobStatusToScheduleStatus(v.status), assignedPersonnel: v.assignedPersonnel, notes: v.notes, clientId, contactId: v.contactId, jobOrderId: j.id });
+        Object.assign(entry, { date: v.jobDate, time: v.startTime, endTime: v.endTime, clientName: displayName, service: v.serviceType, shift: v.shift, status: jobStatusToScheduleStatus(v.status), notes: v.notes, clientId, contactId: v.contactId, jobOrderId: j.id });
         logActivity(clientId, 'Job Order', 'Job Order updated', `${j.jobNo} updated (${v.status}).`);
         showToast('success', `${j.jobNo} updated.`);
       } else {
-        const j = { id: uid('jo'), jobNo: genJobNo(), clientId, ...v, createdBy: 'Chester Carpio', createdAt: nowISO(), updatedAt: nowISO() };
+        // Technician/Assigned Personnel isn't captured here on purpose — nobody knows who
+        // actually did the job until it's encoded after the fact, so every new Job Order
+        // starts unassigned and personnel is only ever set from Encode Job Order.
+        const j = { id: uid('jo'), jobNo: genJobNo(), clientId, ...v, assignedPersonnel: [], createdBy: 'Chester Carpio', createdAt: nowISO(), updatedAt: nowISO() };
         jobOrders.push(j);
-        const entry = { id: 'ce' + (calEntryNextId++), date: v.jobDate, time: v.startTime, endTime: v.endTime, clientName: displayName, service: v.serviceType, shift: v.shift, status: jobStatusToScheduleStatus(v.status), assignedPersonnel: v.assignedPersonnel, notes: v.notes, clientId, contactId: v.contactId, jobOrderId: j.id };
+        const entry = { id: 'ce' + (calEntryNextId++), date: v.jobDate, time: v.startTime, endTime: v.endTime, clientName: displayName, service: v.serviceType, shift: v.shift, status: jobStatusToScheduleStatus(v.status), assignedPersonnel: [], notes: v.notes, clientId, contactId: v.contactId, jobOrderId: j.id };
         calendarEntries.push(entry);
         j.calendarEntryId = entry.id;
         if (serviceRequestId) {
@@ -9122,7 +9185,7 @@
           if (r) { r.status = 'Assigned'; logActivity(clientId, 'Service Request', 'Request assigned', `${r.requestNo} converted to job order ${j.jobNo}.`); }
         }
         logActivity(clientId, 'Job Order', 'Job Order created', `${j.jobNo} (${j.serviceType}) created for ${selectedContact.fullName} on ${v.jobDate}.`);
-        showToast('success', `Job Order ${j.jobNo} created and added to the schedule.`, { label: 'View Schedule', onClick: () => goToPage('calendar-view') });
+        showToast('success', `Job Order ${j.jobNo} created and added to the schedule.`, { label: 'Print Job Order', onClick: () => printJobOrder(j.id) });
       }
       editingJobOrderId = null;
       closeModal();
@@ -9130,12 +9193,12 @@
       if ($('#page-job-orders').classList.contains('active')) renderJobOrdersPage();
     }
 
-    function showJobOrderConflictModal(clientId, serviceRequestId, conflicts) {
+    function showJobOrderConflictModal(clientId, serviceRequestId, conflicts, values) {
       const list = conflicts.map(e => `<li>${esc(e.clientName)}${e.time ? (' &mdash; ' + formatTime12(e.time)) : ''}${e.service ? (' (' + esc(e.service) + ')') : ''}</li>`).join('');
       const body = `<p>The selected personnel are already booked at this time:</p><ul style="margin:10px 0 0;padding-left:18px;">${list}</ul>`;
       openModal('Schedule Conflict', body, [{
         label: 'Continue Anyway', danger: true,
-        onClick: () => { closeModal(); saveJobOrderFromModal(clientId, serviceRequestId, true); }
+        onClick: () => { closeModal(); saveJobOrderFromModal(clientId, serviceRequestId, true, values); }
       }]);
     }
 
